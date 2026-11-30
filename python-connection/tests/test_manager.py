@@ -96,8 +96,7 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         state = await self.resident.start("test")
         with patch.object(relay, "upstream", new_callable=AsyncMock, side_effect=relay.ConnectionFailure("UPSTREAM_AUTH: failed")), patch.object(relay, "socket_open", new_callable=AsyncMock) as direct:
             r, w = await asyncio.open_connection("127.0.0.1", state["port"])
-            auth = self.resident.relay.local_auth
-            w.write(f"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n".encode())
+            w.write(f"CONNECT example.com:443 HTTP/1.1\r\n\r\n".encode())
             await w.drain()
             self.assertIn(b"502", await r.read())
             await relay.close(w)
@@ -120,8 +119,7 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         state = await self.resident.start("test")
         r, w = await asyncio.open_connection("127.0.0.1", state["port"])
         try:
-            auth = self.resident.relay.local_auth
-            w.write(f"CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n".encode())
+            w.write(f"CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\n\r\n".encode())
             await w.drain()
             self.assertIn(b"200", await r.readuntil(b"\r\n\r\n"))
             self.assertEqual(self.resident.snapshot()["state"], "connected")
@@ -154,6 +152,7 @@ class ManagerHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.thread.start()
 
     async def asyncTearDown(self):
+        await self.manager.stop_batch()
         await self.manager.cancel_probe()
         await self.manager.desktop.stop()
         await self.manager.resident.stop()
@@ -196,6 +195,85 @@ class ManagerHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(self.manager.token.encode(), raw)
         self.assertEqual((await self.request("/api/profile?id=..%2F.."))[0], 400)
 
+    async def test_reveal_only_after_authenticated_same_origin_request(self):
+        source = {"name": "demo", "url": "https://fixture.invalid/PRIVATE", "nodes": []}
+        profiles.atomic_json(manager.subscriptions.store_path(), {"sources": {"demo": source, "offline": dict(source, url="")}})
+        for path, ident, field in [("cloud/saved-auth", "test", "password"), ("subscriptions/saved-url", "demo", "url")]:
+            body = {"id": ident}
+            for kwargs in [{"auth": False}, {"headers": {"Origin": "https://other.invalid"}}]:
+                self.assertEqual((await self.request("/api/" + path, body, **kwargs))[0], 403)
+            status, raw = await self.request("/api/" + path, body)
+            self.assertEqual(status, 200)
+            self.assertIn("PRIVATE", json.loads(raw)[field])
+        self.assertNotIn(b"PRIVATE", (await self.request("/api/subscriptions"))[1])
+        self.assertEqual(json.loads((await self.request("/api/subscriptions/saved-url", {"id": "offline"}))[1]), {"url": ""})
+
+    async def test_cloud_edit_loads_credentials_only_in_authenticated_form(self):
+        path = "/api/cloud/edit"
+        form = {"id": "test"}
+        for kwargs in ({"auth": False}, {"headers": {"Origin": "https://other.invalid"}}):
+            status, body = await self.request(path, form, **kwargs)
+            self.assertEqual(status, 403)
+            self.assertNotIn(b"PRIVATE", body)
+        status, body = await self.request(path, form)
+        self.assertEqual(status, 200)
+        draft = json.loads(body)
+        self.assertEqual(draft["credentials"], {"username": "PRIVATE_USER", "password": "PRIVATE_PASSWORD"})
+        self.assertEqual(draft["revision"], profiles.revision("test"))
+
+    async def test_quit_confirms_active_shared_connection(self):
+        await self.request("/api/start", {"id": "test"})
+        self.assertEqual((await self.request("/api/quit", {"confirmed": ["global"]}))[0], 409)
+        self.assertIsNotNone(self.manager.resident.server)
+        self.assertEqual((await self.request("/api/quit", {"confirmed": ["shared"]}))[0], 200)
+        self.assertIsNone(self.manager.resident.server)
+
+    async def test_batch_limits_skips_and_preserves_selection(self):
+        rows = [{"id": str(i), "reason": "unsupported" if i == 9 else "", "node": {"name": str(i)}} for i in range(10)]
+        profiles.atomic_json(manager.subscriptions.store_path(), {"sources": {"demo": {"nodes": rows}}})
+        profiles.use("test")
+        active = peak = 0
+        async def measure(ident, settings):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return {"state": "failed" if settings[0]["name"] == "5" else "response"}
+        with patch.object(self.manager, "measure", measure):
+            status, raw = await self.request("/api/subscriptions/test-all", {"id": "demo"})
+            self.assertEqual((status, json.loads(raw)["total"]), (200, 9))
+            await self.manager.batch_task
+        batch = (await self.manager.state())["batches"]["demo"]
+        self.assertEqual((batch["state"], batch["passed"], batch["failed"], batch["skipped"], peak), ("done", 8, 1, 1, 4))
+        self.assertEqual(set(batch["nodes"]), {str(i) for i in range(9)})
+        self.assertEqual(profiles.current_profile(), "test")
+
+    async def test_cancel_batch_leaves_workers_stopped_and_can_retry(self):
+        rows = [{"id": "one", "node": {"name": "one"}, "reason": ""}]
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        async def measure(*_):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        with patch.object(self.manager, "measure", measure):
+            await self.manager.begin_batch("demo", rows)
+            await asyncio.wait_for(started.wait(), 2)
+            with self.assertRaises(ValueError):
+                await self.manager.begin_probe("test")
+            await self.manager.stop_batch("other")
+            self.assertTrue(self.manager.probing())
+            status, _ = await self.request("/api/subscriptions/cancel-all", {"id": "demo"})
+            self.assertEqual(status, 200)
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse(self.manager.probing())
+            self.assertEqual(self.manager.batches["demo"]["nodes"]["one"]["state"], "cancelled")
+            await self.manager.begin_batch("demo", rows)
+            await self.manager.stop_batch("demo", forget=True)
+            self.assertNotIn("demo", self.manager.batches)
+
     async def test_start_stop_and_explicit_attachment_are_scoped(self):
         self.assertEqual((await self.request("/api/session", {"id": "test"}))[0], 400)
         status, raw = await self.request("/api/start", {"id": "test"})
@@ -206,7 +284,7 @@ class ManagerHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("/api/session", {"id": "other"}))[0], 400)
         status, raw = await self.request("/api/session", {"id": "test"})
         self.assertEqual(status, 200)
-        self.assertIn("token", json.loads(raw))
+        self.assertEqual(json.loads(raw)["token"], "")
         self.assertEqual((await self.request("/api/stop", {}))[0], 200)
         self.assertEqual((await self.request("/api/quit", {}))[0], 200)
 

@@ -13,6 +13,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="按需 CLI 或常驻回环代理；不修改系统网络设置")
     parser.add_argument("--profile", default="default")
+    parser.add_argument("--cwd", help="仅本次 CLI 的项目目录")
     sub = parser.add_subparsers(dest="action", required=True)
     listing = sub.add_parser("profiles")
     listing.add_argument("--json", action="store_true")
@@ -29,13 +30,27 @@ def main():
     importer = sub.add_parser("import-legacy")
     importer.add_argument("directory")
     args = parser.parse_args()
+    if args.cwd:
+        if args.action != "run":
+            parser.error("--cwd 只用于 run")
+        import os
+        os.chdir(args.cwd)
+    if args.action != "profiles" and args.profile == profiles.follow_id():
+        args.profile = profiles.current_profile()
+        if not args.profile and args.action != "web":
+            raise ValueError("请先在管理页使用一个连接")
     if args.action == "profiles":
+        choices, labels = profiles.list_profiles(), profiles.labels()
+        if profiles.current_profile():
+            follow = profiles.follow_id()
+            choices.insert(0, follow)
+            labels[follow] = "跟随当前连接"
         print(
             json.dumps(
-                {"protocol": 1, "profiles": profiles.list_profiles(),
-                 "profile_labels": profiles.labels(),
+                {"protocol": 1, "profiles": choices,
+                 "profile_labels": labels,
                  "capabilities": ["web", "resident", "attach", "subscriptions", "ss", "anytls"]},
-                ensure_ascii=False,
+                ensure_ascii=True,  # Launcher reads UTF-8 JSON even on legacy Windows code pages.
             )
         )
         return 0

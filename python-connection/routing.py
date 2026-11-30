@@ -136,6 +136,10 @@ class Router:
         cn = config.get("china_routing", {})
         self.enabled = bool(cn.get("enabled", False))
         if self.enabled:
+            if cn.get("bundled") is True:
+                from pathlib import Path
+                base = Path(__file__).resolve().parent / "rules"
+                cn = {"domains_file": "cn-domains.txt", "ip_file": "cn-ip.txt"}
             for line in (base / cn["domains_file"]).read_text(encoding="utf-8-sig").splitlines():
                 line = line.strip().lower()
                 if not line or line.startswith("#"):
@@ -192,7 +196,10 @@ class Router:
             return cached[0]
         if self.company(host):
             answer = None
-            for server in self.c["company_dns"]["servers"]:
+            private = self.c.get("private_resolvers", {})
+            matching = [domain for domain in private if matches(host, domain)]
+            servers = private[max(matching, key=len)] if matching else self.c["company_dns"]["servers"]
+            for server in servers:
                 try:
                     answer, ttl = await asyncio.to_thread(
                         query_private_dns, host, server

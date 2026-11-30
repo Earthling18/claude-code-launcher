@@ -1,0 +1,50 @@
+name: Publish connection helper
+on:
+  push:
+    tags: ['connection-v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package the public helper
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          test "$GITHUB_REF_NAME" = "connection-v$version"
+          test "$(gh release view "v$version" --json isPrerelease --jq .isPrerelease)" = true
+          python scripts/package-python.py
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install storage client
+        run: python -m pip install --disable-pip-version-check oss2==2.19.1
+      - name: Upload the versioned helper to OSS and GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.OSS_BUCKET }}
+          OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          import oss2
+          version = os.environ['VERSION']
+          artifact = Path('qa-artifacts') / f'Python-Connection_{version}.zip'
+          key = f'releases/v{version}/{artifact.name}'
+          auth = oss2.Auth(os.environ['OSS_ACCESS_KEY_ID'], os.environ['OSS_ACCESS_KEY_SECRET'])
+          endpoint = os.environ['OSS_ENDPOINT'].removeprefix('https://').removeprefix('http://')
+          bucket = oss2.Bucket(auth, 'https://' + endpoint, os.environ['OSS_BUCKET'])
+          blob = artifact.read_bytes()
+          bucket.put_object(key, blob, headers={'Content-Type': 'application/zip'})
+          assert hashlib.sha256(bucket.get_object(key).read()).digest() == hashlib.sha256(blob).digest()
+          PY
+          gh release upload "v$VERSION" "qa-artifacts/Python-Connection_${VERSION}.zip" --clobber

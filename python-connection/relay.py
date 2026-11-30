@@ -4,12 +4,12 @@
 from routing import Router
 import asyncio
 import base64
+import hashlib
 import hmac
 import http.client
 import ipaddress
 import json
 import pathlib
-import secrets
 import socket
 import ssl
 import sys
@@ -48,7 +48,7 @@ def doh(host, interface):
         s.close()
 
 
-async def socket_open(ip, port, interface="", tls_host=None):
+async def socket_open(ip, port, interface="", tls_host=None, *, pin=b""):
     addr = ipaddress.ip_address(ip)
     s = socket.socket(
         socket.AF_INET6 if addr.version == 6 else socket.AF_INET, socket.SOCK_STREAM
@@ -68,9 +68,26 @@ async def socket_open(ip, port, interface="", tls_host=None):
             ), 12
         )
         kw = {"sock": s}
+        if pin and not tls_host:
+            raise ValueError("证书指纹需要 TLS 连接")
         if tls_host:
-            kw.update(ssl=CTX, server_hostname=tls_host, ssl_handshake_timeout=12)
-        return await asyncio.open_connection(**kw)
+            context = CTX
+            if pin:
+                # The explicitly provisioned leaf digest authenticates this endpoint.
+                # Keep the normal trust context intact for other profiles and DNS.
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.set_alpn_protocols(["http/1.1"])
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            kw.update(ssl=context, server_hostname=tls_host, ssl_handshake_timeout=12)
+        reader, writer = await asyncio.open_connection(**kw)
+        if pin:
+            certificate = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+            if not certificate or not hmac.compare_digest(hashlib.sha256(certificate).digest(), pin):
+                await close(writer)
+                raise ConnectionFailure("TLS_FINGERPRINT: 服务器证书与保存的指纹不一致")
+        return reader, writer
     except BaseException:
         s.close()
         raise
@@ -84,11 +101,13 @@ async def upstream(c, auth, host, port):
     remote = None
     try:
         try:
+            from profiles import certificate_pin
             rr, remote = await socket_open(
                 c["server_ip"],
                 c["server_port"],
                 c.get("interface", ""),
-                c["server_name"],
+                c.get("server_name") or c["server_ip"],
+                pin=certificate_pin(c.get("tls_fingerprint", "")),
             )
         except ssl.SSLError:
             raise ConnectionFailure(
@@ -153,10 +172,6 @@ class Relay:
         if c.get("connection_type") == "node":
             from nodes import NodeTransport
             self.node_transport = NodeTransport(creds["node"], c.get("interface", ""))
-        self.token = secrets.token_urlsafe(24)
-        self.local_auth = (
-            "Basic " + base64.b64encode(("local:" + self.token).encode()).decode()
-        )
         self.stats = {
             "proxy": 0,
             "direct": 0,
@@ -166,13 +181,13 @@ class Relay:
         }
         self.tasks = set()
         self.cache = {}
-        self.router = Router(c, base, doh)
+        from profiles import shared_blocks
+        self.router = Router(dict(c, block=[*shared_blocks(), *c.get("block", [])]), base, doh)
         self.active = 0
         self.upload_bytes = 0
         self.download_bytes = 0
         self.last_activity = None
         self.last_error = None
-        self.auth_rejections = 0
 
     async def upstream(self, host, port):
         if self.node_transport:
@@ -209,7 +224,6 @@ class Relay:
             "download_bytes": self.download_bytes,
             "last_activity": self.last_activity,
             "last_error": self.last_error,
-            "auth_rejections": self.auth_rejections,
             "counts": dict(self.stats, tls_versions=list(self.stats["tls_versions"])),
         }
 
@@ -226,20 +240,6 @@ class Relay:
             head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 10)
             lines = head.decode("iso-8859-1").split("\r\n")
             parts = lines[0].split()
-            headers = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.lower()] = v.strip()
-            if not hmac.compare_digest(
-                headers.get("proxy-authorization", ""), self.local_auth
-            ):
-                self.auth_rejections += 1
-                w.write(
-                    b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="Local"\r\nContent-Length: 0\r\n\r\n'
-                )
-                await w.drain()
-                return
             if len(parts) != 3:
                 raise ValueError("Invalid request")
             tunnel = parts[0] == "CONNECT"

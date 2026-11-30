@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,8 +71,9 @@ class StoreTests(unittest.TestCase):
                 "WSS_PROXY": "old3",
             },
         ):
-            env = runner.child_environment("new-token", 12345)
+            env = runner.child_environment(12345)
             self.assertEqual(env["HTTP_PROXY"], env["https_proxy"])
+            self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:12345")
             self.assertNotIn("*", env["NO_PROXY"])
             self.assertEqual(os.environ["HTTP_PROXY"], "old")
 
@@ -263,7 +265,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 "-subj",
                 "/CN=localhost",
                 "-addext",
-                "subjectAltName=DNS:localhost",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
             ],
             check=True,
             stdout=subprocess.DEVNULL,
@@ -309,20 +311,13 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await relay.close(writer)
 
-    async def test_authenticated_tls_and_local_auth_streaming(self):
+    async def test_cloud_authenticated_tls_and_passwordless_loopback_streaming(self):
         proxy = relay.Relay(self.c, self.creds)
         server = await asyncio.start_server(proxy.accept, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         try:
             r, w = await asyncio.open_connection("127.0.0.1", port)
             w.write(b"CONNECT target.test:443 HTTP/1.1\r\n\r\n")
-            self.assertIn(b"407", await r.readuntil(b"\r\n\r\n"))
-            await relay.close(w)
-            self.assertEqual(self.connections, 0)
-            r, w = await asyncio.open_connection("127.0.0.1", port)
-            w.write(
-                f"CONNECT target.test:443 HTTP/1.1\r\nProxy-Authorization: {proxy.local_auth}\r\n\r\n".encode()
-            )
             self.assertIn(b"200", await r.readuntil(b"\r\n\r\n"))
             for chunk in [b"first-token", b"next-token", b"last-token"]:
                 w.write(chunk)
@@ -363,7 +358,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             w.write(
                 (
                     f"GET http://127.0.0.1:{origin_port}/test HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                    f"Proxy-Authorization: {proxy.local_auth}\r\nConnection: keep-alive\r\n\r\n"
+                    "Proxy-Authorization: Basic bGVnYWN5OnRlc3Q=\r\nConnection: keep-alive\r\n\r\n"
                 ).encode()
             )
             await w.drain()
@@ -392,6 +387,31 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     Path(tmp),
                 )
             self.assertFalse(marker.exists())
+
+    async def test_ip_no_domain_trusted_ip_san_and_explicit_pin(self):
+        c = dict(self.c)
+        c.pop("server_name")
+        profiles.validate(c)
+        auth = "Basic " + base64.b64encode(b"test:test-password").decode()
+        _, writer = await relay.upstream(c, auth, "target.test", 443)
+        await relay.close(writer)
+        der = ssl.PEM_cert_to_DER_cert(self.cert.read_text())
+        fingerprint = hashlib.sha256(der).hexdigest().upper()
+        c["tls_fingerprint"] = ":".join(fingerprint[i:i+2] for i in range(0, 64, 2))
+        with patch.object(relay, "CTX", ssl.create_default_context()):
+            _, writer = await relay.upstream(c, auth, "target.test", 443)
+            await relay.close(writer)
+            self.assertEqual(self.connections, 2)
+            c["tls_fingerprint"] = "0" * 64
+            with self.assertRaisesRegex(relay.ConnectionFailure, "TLS_FINGERPRINT"):
+                await relay.upstream(c, auth, "target.test", 443)
+            del c["tls_fingerprint"]
+            with self.assertRaisesRegex(relay.ConnectionFailure, "TLS_CERTIFICATE"):
+                await relay.upstream(c, auth, "target.test", 443)
+            self.assertEqual(self.connections, 2)
+        for bad in ("::", "abc", "0" * 63, None):
+            with self.assertRaises(ValueError):
+                profiles.validate(dict(c, tls_fingerprint=bad))
 
     async def test_certificate_mismatch_fails_closed(self):
         c = dict(self.c, server_name="wrong.test")
@@ -495,7 +515,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
             first, second = urlsplit(one["HTTP_PROXY"]), urlsplit(two["HTTP_PROXY"])
             self.assertNotEqual(first.port, second.port)
-            self.assertNotEqual(first.password, second.password)
+            self.assertIsNone(first.password)
+            self.assertIsNone(second.password)
             for port in (first.port, second.port):
                 with self.assertRaises(OSError):
                     await asyncio.open_connection("127.0.0.1", port)

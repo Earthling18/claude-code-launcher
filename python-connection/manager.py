@@ -1,6 +1,7 @@
 """Loopback-only configuration UI. No global proxy, shell or service changes."""
 
 import asyncio
+import copy
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -8,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import signal
 import threading
 import time
@@ -16,14 +16,19 @@ import urllib.parse
 import webbrowser
 
 import profiles
+import latency
+import global_proxy
+import native_proxy
+import launch_commands
 import subscriptions
+import launcher_presets
 import components
 from resident import Resident
 from runner import child_environment
 from desktop import DesktopSession
 
 ASSETS = Path(__file__).parent / "web"
-FIELDS = {"name", "server_ip", "server_port", "server_name", "interface", "default",
+FIELDS = {"name", "server_ip", "server_port", "server_name", "tls_fingerprint", "interface", "default",
           "direct", "proxy", "block", "company_dns", "china_routing", "routing_mode", "connection_type", "subscription_ref"}
 
 
@@ -31,6 +36,7 @@ class Manager:
     def __init__(self, loop):
         self.loop = loop
         self.resident = Resident()
+        self.system = global_proxy.GlobalSession()
         self.token = secrets.token_urlsafe(32)
         self.origin = ""
         self.stop = asyncio.Event()
@@ -39,6 +45,8 @@ class Manager:
         self.diagnostic = {"state": "idle"}
         self.probe_task = None
         self.diagnostics = {}
+        self.batch_task = None
+        self.batches = {}
         self.desktop = DesktopSession()
         self.component_task = None
         self.component_state = "ready" if components.available() else "missing"
@@ -52,8 +60,9 @@ class Manager:
             raise
 
     async def state(self):
-        return {"active": self.resident.snapshot(), "diagnostic": dict(self.diagnostic),
-                "desktop": self.desktop.snapshot(), "components": self.component_state, "diagnostics": dict(self.diagnostics)}
+        return {"global_proxy": self.system.status(), "active": self.resident.snapshot(), "diagnostic": dict(self.diagnostic),
+                "desktop": self.desktop.snapshot(), "components": self.component_state, "diagnostics": dict(self.diagnostics),
+                "batches": copy.deepcopy(self.batches)}
 
     async def install_components(self):
         if self.component_task and not self.component_task.done():
@@ -74,66 +83,109 @@ class Manager:
     async def session(self, profile):
         if not self.resident.server or self.resident.profile != profile:
             raise ValueError("请先启动所选方案的常驻代理")
-        return {"port": self.resident.port, "token": self.resident.relay.token}
+        return {"port": self.resident.port, "token": ""}
 
-    async def begin_probe(self, profile):
-        if self.probe_task and not self.probe_task.done():
+    def probing(self):
+        return any(task and not task.done() for task in (self.probe_task, self.batch_task))
+
+    async def begin_probe(self, profile, settings=None):
+        if self.probing():
             raise ValueError("诊断正在进行")
-        profiles.load(profile)
+        if settings is None:
+            profiles.load(profile)
         self.diagnostic = {"state": "running", "profile": profile}
-        self.probe_task = asyncio.create_task(self.probe(profile))
+        self.probe_task = asyncio.create_task(self.probe(profile, settings))
         return dict(self.diagnostic)
 
-    async def probe(self, profile):
-        test = Resident()
-        process = None
-        started = time.monotonic()
+    async def probe(self, profile, settings=None):
         try:
-            state = await test.start(profile)
-            curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
-            if not curl:
-                raise FileNotFoundError()
-            # Fixed diagnostic target, bounded subprocess, no credential in argv.
-            process = await asyncio.create_subprocess_exec(
-                curl, "--connect-timeout", "8", "--max-time", "25", "-sS",
-                "-o", os.devnull, "-w", "%{http_code}",
-                "https://chatgpt.com/backend-api/models",
-                env=child_environment(test.relay.token, state["port"]),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-            output, _ = await asyncio.wait_for(process.communicate(), 30)
-            status = output.decode("ascii", errors="replace")
-            ok = process.returncode == 0 and status in ("200", "401", "403", "404", "405")
-            self.diagnostic = {
-                "state": "response" if ok else "failed", "profile": profile,
-                "http_status": status if status.isdigit() else "000",
-                "elapsed_ms": round((time.monotonic() - started) * 1000),
-                "error": test.relay.last_error,
-                "time": time.time(), "model_verified": False,
-            }
+            self.diagnostic = await self.measure(profile, settings)
         except asyncio.CancelledError:
-            self.diagnostic = {"state": "cancelled", "profile": profile}
+            self.diagnostic = {"state": "cancelled", "profile": profile, "time": time.time()}
             raise
-        except Exception:
-            self.diagnostic = {"state": "failed", "profile": profile, "error": "DIAGNOSTIC"}
         finally:
             self.diagnostics[profile] = dict(self.diagnostic)
-            if process and process.returncode is None:
-                process.kill()
-                await process.wait()
+
+    async def measure(self, profile, settings):
+        test = Resident()
+        try:
+            config, creds, base = settings or profiles.load(profile)
+            state = await test.start(profile, settings=(latency.force_probe_route(profiles.runtime_rules(config)), creds, base))
+            result = await latency.check(child_environment(state["port"]))
+            if test.relay.last_error:
+                result = {"state": "failed", "error": test.relay.last_error}
+            elif result["state"] == "response" and not test.relay.stats["proxy"]:
+                result = {"state": "failed", "error": "PROXY_ROUTE"}
+        except Exception:
+            result = {"state": "failed", "error": "DIAGNOSTIC"}
+        finally:
             await test.stop()
+        return dict(result, profile=profile, time=time.time())
+
+    async def begin_batch(self, source, rows):
+        if self.probing():
+            raise ValueError("诊断正在进行")
+        pending = [r for r in rows if not r["reason"]]
+        if not pending:
+            raise ValueError("没有可检测的兼容节点")
+        batch = {"state": "running", "started": time.time(), "total": len(pending),
+                 "skipped": len(rows)-len(pending), "passed": 0, "failed": 0, "nodes": {}}
+        self.batches[source] = batch
+        self.batch_task = asyncio.create_task(self.run_batch(source, iter(pending), batch))
+        return {"total": len(pending)}
+
+    async def run_batch(self, source, pending, batch):
+        async def work():
+            for row in pending:
+                key = row["id"]
+                batch["nodes"][key] = {"state": "running"}
+                try:
+                    ident, settings = subscriptions.candidate(source, key, snapshot=row["node"])
+                    result = await self.measure(ident, settings)
+                except Exception:
+                    result = {"state": "failed", "error": "DIAGNOSTIC", "time": time.time()}
+                batch["nodes"][key] = result
+                batch["passed" if result["state"] == "response" else "failed"] += 1
+        try:
+            async with asyncio.TaskGroup() as workers:
+                for _ in range(min(4, batch["total"])):
+                    workers.create_task(work())
+            batch["state"] = "done"
+        finally:
+            if batch["state"] == "running":
+                batch["state"] = "cancelled"
+            for item in batch["nodes"].values():
+                if item["state"] == "running":
+                    item.update(state="cancelled", time=time.time())
+
+    async def stop_batch(self, source=None, forget=False):
+        for key, batch in list(self.batches.items()):
+            if source is not None and source != key:
+                continue
+            if batch["state"] == "running" and self.batch_task:
+                self.batch_task.cancel()
+                await asyncio.gather(self.batch_task, return_exceptions=True)
+                batch["state"] = "cancelled"
+            if forget:
+                del self.batches[key]
 
     async def cancel_probe(self):
         if self.probe_task and not self.probe_task.done():
             self.probe_task.cancel()
             await asyncio.gather(self.probe_task, return_exceptions=True)
 
-    async def quit(self):
+    async def quit(self, confirmed=()):
+        running = {name for name, active in (
+            ("global", self.system.status()["on"]), ("shared", self.resident.server),
+            ("desktop", self.desktop.process)) if active}
+        if running.difference(confirmed):
+            raise ValueError("连接状态已变化，请重新点击退出并确认。")
+        await self.system.disable()
         if self.component_task and not self.component_task.done():
             self.component_task.cancel()
             await asyncio.gather(self.component_task, return_exceptions=True)
-        if self.resident.server or self.desktop.process:
-            raise ValueError("请先停止常驻代理和专用客户端")
+        await self.desktop.stop()
+        await self.resident.stop()
         self.stop.set()
 
 
@@ -201,7 +253,13 @@ def handler_for(manager):
                                 rows.append({"id": ident, "name": c.get("name") or ident, "type": c.get("connection_type", "cloud"), "subscription_ref": c.get("subscription_ref")})
                             except Exception:
                                 rows.append({"id": ident, "name": ident + "（配置需修复）"})
-                        self.reply(200, dict(manager.call(manager.state()), profiles=rows))
+                        self.reply(200, dict(manager.call(manager.state()), profiles=rows, windows=os.name == "nt", current=profiles.current_profile(), source=profiles.selection().get("source", "")))
+                    elif parsed.path == "/api/direct-list":
+                        self.reply(200, profiles.direct_view())
+                    elif parsed.path == "/api/blocks":
+                        self.reply(200, {"rules": profiles.shared_blocks()})
+                    elif parsed.path == "/api/default-rules":
+                        self.reply(200, profiles.default_rules())
                     elif parsed.path == "/api/subscriptions":
                         self.reply(200, {"sources": subscriptions.view()})
                     elif parsed.path == "/api/profile":
@@ -228,12 +286,90 @@ def handler_for(manager):
                 manager.touched = time.monotonic()
                 with manager.lock:
                     path = urllib.parse.urlsplit(self.path).path
-                    if path == "/api/components/install":
+                    if path == "/api/launcher/preset":
+                        try:
+                            self.reply(200, launcher_presets.add(data.get("id")))
+                        except launcher_presets.RegistrationError as exc:
+                            self.reply(409, {"error": str(exc)})
+                        except OSError:
+                            self.reply(400, {"error": "无法写入启动器配置，请检查当前用户的文件权限后重试。"})
+                    elif path == "/api/components/install":
                         self.reply(200, manager.call(manager.install_components()))
+                    elif path == "/api/subscriptions/rename":
+                        result = subscriptions.rename_source(data.get("id"), data.get("name"))
+                        self.reply(200, dict(result, **launcher_presets.sync_names(source=result["id"], renamed=True)))
                     elif path == "/api/subscriptions/import":
-                        self.reply(200, subscriptions.import_source(data.get("name", ""), data.get("text", ""), data.get("url", ""), data.get("id")))
+                        old_name = subscriptions.catalog()["sources"].get(data.get("id"), {}).get("name")
+                        result = subscriptions.import_source(data.get("name", ""), data.get("text", ""), data.get("url", ""), data.get("id"))
+                        manager.call(manager.stop_batch(result["id"], forget=True))
+                        if data.get("id") and data.get("name"):
+                            result.update(launcher_presets.sync_names(source=result["id"], renamed=old_name != data["name"].strip()))
+                        self.reply(200, result)
                     elif path == "/api/subscriptions/select":
-                        self.reply(200, subscriptions.select(data["source"], data["node"]))
+                        result = subscriptions.select(data["source"], data["node"])
+                        profiles.use(result["id"])
+                        self.reply(200, dict(result, **launcher_presets.sync_names(follow_only=True)))
+                    elif path == "/api/command":
+                        if not profiles.current_profile():
+                            self.reply(400, {"error": "请先到配置页选用连接"})
+                            return
+                        try:
+                            command = launch_commands.build(data, profiles.follow_id())
+                        except ValueError:
+                            self.reply(400, {"error": "请选择本机终端并填写完整目录，或留空使用当前目录。"})
+                            return
+                        self.reply(200, {"command": command})
+                    elif path == "/api/direct-list":
+                        try:
+                            self.reply(200, profiles.edit_direct(data))
+                        except ValueError as exc:
+                            self.reply(400, {"error": str(exc)})
+                    elif path == "/api/blocks":
+                        try:
+                            profiles.set_blocks(data["rules"], data["previous"])
+                        except ValueError:
+                            self.reply(409 if data["previous"] != profiles.shared_blocks() else 400,
+                                       {"error": "规则已变化或格式无效。每行填写域名、*.域名、IP 或网段，可重新载入已保存的清单。"})
+                            return
+                        self.reply(200, {"rules": profiles.shared_blocks()})
+                    elif path == "/api/subscriptions/choose":
+                        result = subscriptions.choose_source(data["id"])
+                        self.reply(200, dict(result, **launcher_presets.sync_names(follow_only=True)))
+                    elif path == "/api/subscriptions/remove":
+                        subscriptions.remove_source(data["id"])
+                        manager.call(manager.stop_batch(data["id"], forget=True))
+                        self.reply(200, {"ok": True})
+                    elif path == "/api/cloud/edit":
+                        profile = data["id"]
+                        cfg, creds, _ = profiles.load(profile)
+                        if cfg.get("connection_type", "cloud") != "cloud":
+                            raise ValueError("请选择云方案")
+                        self.reply(200, dict(profile_view(profile), credentials={k: creds[k] for k in ("username", "password")}))
+                    elif path == "/api/cloud/saved-auth":
+                        cfg, creds, _ = profiles.load(data["id"])
+                        if cfg.get("connection_type", "cloud") != "cloud":
+                            raise ValueError("请选择云方案")
+                        self.reply(200, {k: creds[k] for k in ("username", "password")})
+                    elif path == "/api/subscriptions/saved-url":
+                        source = subscriptions.catalog()["sources"].get(data["id"])
+                        if not source:
+                            raise ValueError("订阅不存在")
+                        self.reply(200, {"url": source.get("url", "")})
+                    elif path == "/api/subscriptions/test-all":
+                        source = subscriptions.catalog()["sources"].get(data["id"])
+                        if not source:
+                            raise ValueError("订阅不存在")
+                        self.reply(200, manager.call(manager.begin_batch(data["id"], source["nodes"])))
+                    elif path == "/api/subscriptions/cancel-all":
+                        manager.call(manager.stop_batch(data["id"]))
+                        self.reply(200, {"ok": True})
+                    elif path == "/api/subscriptions/test":
+                        ident, settings = subscriptions.candidate(data["source"], data["node"])
+                        ident = "test-" + ident
+                        self.reply(200, manager.call(manager.begin_probe(ident, settings)))
+                    elif path == "/api/use":
+                        profiles.use(data["id"])
+                        self.reply(200, dict(id=data["id"], **launcher_presets.sync_names(follow_only=True)))
                     elif path == "/api/save":
                         ident = data.get("id") or "connection-" + secrets.token_hex(6)
                         old, creds = {}, {}
@@ -252,7 +388,17 @@ def handler_for(manager):
                         if replacement:
                             creds = replacement
                         profiles.save(ident, c, creds, data.get("revision"))
-                        self.reply(200, profile_view(ident))
+                        result = profile_view(ident)
+                        if old:
+                            sync_label = old.get("name") != c.get("name") or (old == c and not replacement)
+                            result.update(launcher_presets.sync_names(profile=ident, renamed=sync_label))
+                        self.reply(200, result)
+                    elif path == "/api/global/on":
+                        manager.call(manager.system.enable(profiles.current_profile()))
+                        self.reply(200, manager.system.status())
+                    elif path == "/api/global/off":
+                        manager.call(manager.system.disable())
+                        self.reply(200, manager.system.status())
                     elif path == "/api/start":
                         port = data.get("port", 0)
                         if type(port) is not int or not 0 <= port <= 65535:
@@ -280,50 +426,49 @@ def handler_for(manager):
                     elif path == "/api/desktop/stop":
                         manager.call(manager.desktop.stop())
                         self.reply(200, {"state": "stopped"})
-                    elif path == "/api/desktop/credential":
-                        self.reply(200, manager.call(manager.desktop.local_credential()))
                     elif path == "/api/quit":
-                        manager.call(manager.quit())
+                        manager.call(manager.quit(data.get("confirmed", [])))
                         self.reply(200, {"ok": True})
                     else:
                         self.reply(404, {"error": "不存在的操作"})
+            except native_proxy.ProxyError as exc:
+                self.reply(409, {"error": str(exc)})
             except ValueError as exc:
                 path = urllib.parse.urlsplit(self.path).path
-                if path.startswith("/api/subscriptions/"):
-                    self.reply(400, {"error": "订阅操作失败：检查格式和有效期。若更新后只剩不支持的协议，保留原节点；也可粘贴 SS / AnyTLS 配置。原连接不变。"})
+                if path == "/api/quit":
+                    self.reply(409 if data.get("confirmed") else 400, {"error": "连接状态已变化，请再点一次退出，确认要关闭的连接。"})
+                elif path == "/api/save":
+                    self.reply(400, {"error": "保存失败，请检查 IP、端口、TLS 证书域名、认证及分流格式。原方案仍可使用。"})
+                elif path.startswith("/api/subscriptions/"):
+                    safe = {
+                        "诊断正在进行", "没有可检测的兼容节点", "订阅不存在", "请填写订阅名称（最多 80 字）", "请先安装节点支持组件", "请输入完整 HTTPS 订阅地址", "订阅获取失败；检查地址、有效期及网络，也可以粘贴配置内容",
+                        "更新后的订阅没有支持的节点；保留原节点，请检查订阅类型", "订阅过大", "订阅为空", "订阅不存在",
+                        "没有找到有效节点列表（最多 2000 个）", "没有找到节点", "SS URI 无效",
+                        "订阅发生跳转，请使用服务商的最终 HTTPS 订阅地址", "订阅含 YAML 引用；请导出不带引用的节点列表",
+                        "不支持内网订阅地址", "请填写订阅名称（最多 80 字）"
+                    }
+                    message = str(exc) if str(exc) in safe else "无法导入或读取节点。请检查链接是否有效，或粘贴 SS 链接、Clash YAML / JSON 配置。"
+                    self.reply(400, {"error": message})
                 else:
-                    self.reply(400, {"error": "操作未完成，请检查配置；已有客户端或常驻连接请先停止。"})
+                    self.reply(400, {"error": "操作未完成，请检查所选连接和配置。"})
             except Exception:
                 message = ("客户端未打开：检查官方客户端安装；已有专用窗口时请先退出它再试。原客户端未修改。"
                            if urllib.parse.urlsplit(self.path).path.startswith("/api/desktop/") else
-                           "操作未完成：检查配置、认证信息和端口；退出管理前需先关闭专用客户端并停止常驻代理。")
+                           "操作未完成，请检查连接设置后重试。")
                 self.reply(400, {"error": message})
     return Handler
 
 
-@contextlib.contextmanager
 def single_manager():
-    """OS lock is released on crashes; no stale PID guessing or process killing."""
-    profiles.ROOT.mkdir(parents=True, exist_ok=True)
-    stream = (profiles.ROOT / ".manager.lock").open("a+b")
-    try:
-        if os.name == "nt":
-            import msvcrt
-            if stream.tell() == 0:
-                stream.write(b"0")
-                stream.flush()
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        stream.close()
+    return profiles.store_lock(profiles.ROOT / ".manager.lock", wait=False)
 
 
-async def run(profile, open_browser=True, start_resident=False, port=0):
+async def run(profile, open_browser=True, start_resident=False, port=0, page="apps"):
     manager = Manager(asyncio.get_running_loop())
+    launcher_presets.sync_names()  # Repair display names left by older versions.
+    if manager.system.pending:
+        with contextlib.suppress(native_proxy.ProxyError):
+            await manager.system.disable()
     if start_resident:
         await manager.resident.start(profile, port)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(manager))
@@ -333,9 +478,10 @@ async def run(profile, open_browser=True, start_resident=False, port=0):
     profiles.atomic_json(runtime, {"origin": manager.origin, "token": manager.token})
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    url = manager.origin + "/#" + urllib.parse.urlencode({"token": manager.token, "profile": profile})
-    print(f"[connection] 管理页 {manager.origin}；关闭网页不会关闭常驻代理。", flush=True)
-    print("[connection] 退出管理请先停止常驻连接，再点击“退出管理”。", flush=True)
+    url = manager.origin + "/#" + urllib.parse.urlencode({"token": manager.token, "profile": profile, "page": page})
+    print(f"连接管理页：{manager.origin}", flush=True)
+    print("使用全局代理时，请保留这个终端窗口。网页可以关，再次打开会回到同一个连接助手。", flush=True)
+    print("点网页右上角「退出连接助手」可结束管理并关闭全局代理。单独启动的 CLI 终端可继续使用。", flush=True)
     if open_browser:
         await asyncio.to_thread(webbrowser.open, url)
     registered = []
@@ -351,12 +497,15 @@ async def run(profile, open_browser=True, start_resident=False, port=0):
                 await asyncio.wait_for(manager.stop.wait(), 5)
             # No proxy ownership => stale management page may exit. Active
             # residents deliberately remain alive until explicitly stopped.
-            if not manager.resident.server and not manager.desktop.process and time.monotonic() - manager.touched > 900:
+            if not manager.system.resident.server and not manager.resident.server and not manager.desktop.process and time.monotonic() - manager.touched > 900:
                 manager.stop.set()
     finally:
         if manager.component_task and not manager.component_task.done():
             manager.component_task.cancel()
             await asyncio.gather(manager.component_task, return_exceptions=True)
+        with contextlib.suppress(native_proxy.ProxyError):
+            await manager.system.disable()
+        await manager.stop_batch()
         await manager.cancel_probe()
         await manager.desktop.stop()
         await manager.resident.stop()
@@ -367,24 +516,40 @@ async def run(profile, open_browser=True, start_resident=False, port=0):
             manager.loop.remove_signal_handler(sig)
 
 
-def main(profile="default", open_browser=True, start_resident=False, port=0):
+def existing_manager():
+    """The lock can become visible before the manager has published its port."""
+    import http.client
+    deadline = time.monotonic() + 4
+    while True:
+        conn = None
+        try:
+            data = json.loads((profiles.ROOT / ".manager.json").read_text(encoding="utf-8-sig"))
+            address = urllib.parse.urlsplit(data["origin"])
+            if address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port:
+                raise ValueError("管理页地址无效")
+            conn = http.client.HTTPConnection(address.hostname, address.port, timeout=2)
+            conn.request("GET", "/api/state", headers={"Authorization": "Bearer " + data["token"]})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError("管理页验证失败")
+            return data, conn, json.loads(response.read())
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            if conn:
+                conn.close()
+            if time.monotonic() >= deadline:
+                raise ValueError("连接助手暂时没有响应。请稍后重新打开。") from None
+            time.sleep(0.1)
+
+
+def main(profile="default", open_browser=True, start_resident=False, port=0, page="apps"):
     lock = single_manager()
     try:
         lock.__enter__()
     except (BlockingIOError, PermissionError):
         # Reopen this installation's existing manager, never start a second one.
         import http.client
-        data = json.loads((profiles.ROOT / ".manager.json").read_text(encoding="utf-8-sig"))
-        address = urllib.parse.urlsplit(data["origin"])
-        if address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port:
-            raise ValueError("管理页地址无效")
-        conn = http.client.HTTPConnection(address.hostname, address.port, timeout=3)
+        data, conn, state = existing_manager()
         try:
-            conn.request("GET", "/api/state", headers={"Authorization": "Bearer " + data["token"]})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise ValueError("管理页验证失败")
-            state = json.loads(response.read())
             if start_resident:
                 active = state["active"]
                 if active["state"] != "stopped":
@@ -402,10 +567,11 @@ def main(profile="default", open_browser=True, start_resident=False, port=0):
         finally:
             conn.close()
         if open_browser:
-            webbrowser.open(data["origin"] + "/#" + urllib.parse.urlencode({"token": data["token"], "profile": profile}))
+            print("已打开正在运行的连接助手，当前代理继续使用。", flush=True)
+            webbrowser.open(data["origin"] + "/#" + urllib.parse.urlencode({"token": data["token"], "profile": profile, "page": page}))
         return
     try:
-        asyncio.run(run(profile, open_browser, start_resident, port))
+        asyncio.run(run(profile, open_browser, start_resident, port, page))
     finally:
         lock.__exit__(None, None, None)
 
@@ -436,7 +602,7 @@ def attach(profile, args):
     runner.own_windows_process_tree()
     interactive = sys.stdin.isatty()
     grouped = os.name != "nt" and not interactive
-    child = subprocess.Popen(argv, env=child_environment(session["token"], session["port"]),
+    child = subprocess.Popen(argv, env=child_environment(session["port"]),
                              start_new_session=grouped)
     handlers = []
     terminating = False

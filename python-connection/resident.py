@@ -15,11 +15,11 @@ class Resident:
         self.port = None
         self.started_at = None
 
-    async def start(self, profile, port=0):
+    async def start(self, profile, port=0, settings=None):
         if self.server:
             raise ValueError("请先停止当前常驻连接；不会中途切换正在使用的方案")
-        c, creds, base = profiles.load(profile)
-        relay = Relay(c, creds, base)
+        c, creds, base = settings or profiles.load(profile)
+        relay = Relay(c if settings is not None else profiles.runtime_rules(c), creds, base)
         # Deliberately no preflight: waiting must not itself produce traffic.
         server = await asyncio.start_server(relay.accept, "127.0.0.1", port, limit=32768)
         self.server, self.relay = server, relay

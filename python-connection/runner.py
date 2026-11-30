@@ -1,4 +1,4 @@
-"""One authenticated loopback listener per child CLI; no persistent environment edits."""
+"""One loopback listener per child CLI; no persistent environment edits."""
 
 import asyncio
 import json
@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import signal
 import sys
-from urllib.parse import urlsplit
 
 import profiles
 from relay import Relay, ConnectionFailure, close, upstream
@@ -109,7 +108,7 @@ def child_argv(args):
     return [resolved, *result[1:]]
 
 
-def child_environment(token, port):
+def child_environment(port):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -123,7 +122,7 @@ def child_environment(token, port):
             "no_proxy",
         )
     }
-    url = f"http://local:{token}@127.0.0.1:{port}"
+    url = f"http://127.0.0.1:{port}"
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "WS_PROXY", "WSS_PROXY"):
         env[key] = env[key.lower()] = url
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
@@ -175,58 +174,18 @@ async def isolated_child_argv(args):
 
 
 async def diagnose(relay, env, c):
-    curl = shutil.which("curl.exe" if WINDOWS else "curl")
-    if not curl:
-        raise FileNotFoundError("CURL_NOT_FOUND")
-    # This is an unauthenticated network test, never a model/account acceptance test.
-    target = c.get("diagnostic_url", "https://chatgpt.com/backend-api/models")
-    if (
-        urlsplit(target).scheme != "https"
-        or urlsplit(target).username
-        or urlsplit(target).query
-    ):
-        raise ValueError("诊断地址必须为不含凭据和查询参数的 HTTPS URL")
-    p = await asyncio.create_subprocess_exec(
-        curl,
-        "--max-time",
-        "30",
-        "--connect-timeout",
-        "12",
-        "-sS",
-        "-o",
-        os.devnull,
-        "-w",
-        "%{http_code}",
-        target,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    try:
-        output, _ = await asyncio.wait_for(p.communicate(), 35)
-    finally:
-        if p.returncode is None:
-            p.kill()
-            await p.wait()
-    status = output.decode("ascii", errors="replace")
-    ok = (
-        p.returncode == 0
-        and status.isdigit()
-        and int(status) in (200, 401, 403, 404, 405)
-    )
-    ok = ok and relay.stats["failed"] == 0
-    print(
-        f'目标 HTTPS：HTTP {status}；curl={p.returncode}；路由计数 proxy={relay.stats["proxy"]}, direct={relay.stats["direct"]}'
-    )
-    print(
-        "此检查只验证网络响应；401 表示未携带模型账号认证，403 需要进一步检查目标访问权限。"
-    )
-    print("模型是否可用，仍需在 Codex / Claude Code 中完成一次真实请求。")
-    return 0 if ok else 1
+    import latency
+    result = await latency.check(env)
+    if result["state"] == "response" and relay.stats["proxy"]:
+        print(f"节点可达，HTTPS 响应延迟 {result['elapsed_ms']} ms")
+        return 0
+    print("节点检测失败：" + (relay.last_error or result.get("error", "PROXY_ROUTE")))
+    return 1
 
 
 async def execute(args, c, creds, base, doctor=False):
-    relay = Relay(c, creds, base)
+    import latency
+    relay = Relay(latency.force_probe_route(c) if doctor else c, creds, base)
     child = None
     server = None
     handlers = []
@@ -239,17 +198,17 @@ async def execute(args, c, creds, base, doctor=False):
         host = c.get("probe_host", "chatgpt.com")
         if any(ch.isspace() or ch in "/\\\r\n" for ch in host):
             raise ValueError("探测域名无效")
-        if not relay.node_transport:
+        if not doctor and not relay.node_transport:
             _, remote = await relay.upstream(host, 443)
             version = remote.get_extra_info("ssl_object").version()
             await close(remote)
             print(f"[connection] 加密入口及上游 CONNECT 已通过（{version}），不代表模型认证成功。", flush=True)
-        else:
+        elif not doctor:
             print("[connection] 本地节点配置已验证；实际请求连接节点，失败不会直连。", flush=True)
         own_windows_process_tree()
         server = await asyncio.start_server(relay.accept, "127.0.0.1", 0, limit=32768)
         port = server.sockets[0].getsockname()[1]
-        env = child_environment(relay.token, port)
+        env = child_environment(port)
         if doctor:
             return await diagnose(relay, env, c)
         print(
@@ -316,7 +275,7 @@ async def execute(args, c, creds, base, doctor=False):
 def run(profile, args, doctor=False):
     c, creds, base = profiles.load(profile)
     try:
-        return asyncio.run(execute(args, c, creds, base, doctor))
+        return asyncio.run(execute(args, profiles.runtime_rules(c), creds, base, doctor))
     except ConnectionFailure as exc:
         print("[connection] " + str(exc), file=sys.stderr)
         return 1

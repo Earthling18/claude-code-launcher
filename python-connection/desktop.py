@@ -78,11 +78,6 @@ class DesktopSession:
                 "profile": self.profile, "error": self.error, "connection": self.relay.snapshot(),
                 "model_verified": False, "mode": self.mode}
 
-    async def local_credential(self):
-        if not self.process or self.process.returncode is not None or not self.relay.relay:
-            raise ValueError("DESKTOP_NOT_RUNNING")
-        return {"username": "local", "password": self.relay.relay.token, "port": self.relay.port}
-
     async def start(self, profile, mode="existing"):
         async with self.guard:
             if mode not in ("existing", "isolated"):
@@ -129,7 +124,7 @@ class DesktopSession:
             self.error = None
             try:
                 state = await self.relay.start(profile)
-                env = child_environment(self.relay.relay.token, state["port"])
+                env = child_environment(state["port"])
                 env.update(CODEX_APP_SERVER_FORCE_CLI="1", CODEX_APP_SERVER_USE_LOCAL_DAEMON="0")
                 args = []
                 # Native runtime rereads this private, isolated home after shell

@@ -113,9 +113,26 @@ def catalog():
     return json.loads(p.read_text(encoding="utf-8-sig")) if p.exists() else {'version':1,'sources':{}}
 
 def view():
-    result=[]
-    for ident,s in catalog()['sources'].items():
-        result.append({'id':ident,'name':s['name'],'can_update':bool(s.get('url')),'nodes':[{'id':r['id'],'name':r['node']['name'],'type':r['node']['type'],'supported':not r['reason'],'reason':r['reason']} for r in s['nodes']]})
+    current = profiles.current_profile()
+    reference, saved_node = {}, None
+    if current:
+        try:
+            config, credentials, _ = profiles.load(current)
+            reference = config.get("subscription_ref", {})
+            saved_node = credentials.get("node")
+        except (ValueError, OSError):
+            pass  # A damaged snapshot must not prevent importing a replacement.
+    result = []
+    for ident, source in catalog()["sources"].items():
+        choices = []
+        for row in source["nodes"]:
+            item = row["node"]
+            active = reference.get("source") == ident and reference.get("node") == row["id"]
+            choices.append({"id": row["id"], "name": item["name"], "type": item["type"],
+                            "supported": not row["reason"], "reason": row["reason"],
+                            "needs_apply": active and item != saved_node})
+        result.append({"id": ident, "name": source["name"], "can_update": bool(source.get("url")),
+                       "nodes": choices})
     return result
 
 
@@ -123,16 +140,62 @@ def import_source(name,text='',url='',ident=None):
     c=catalog()
     if ident:
         if ident not in c['sources']:raise ValueError('订阅不存在')
-        old=c['sources'][ident];name=old['name'];url=old.get('url','')
-        if not url:raise ValueError('粘贴导入的订阅请重新导入内容')
+        old=c['sources'][ident]
+        name=name or old['name']
+        if not text and not url:
+            url=old.get('url','')
+            if not url:raise ValueError('请粘贴新的订阅内容')
     else:ident='sub-'+__import__('secrets').token_hex(6)
     if not isinstance(name,str) or not name.strip() or len(name)>80:raise ValueError('请填写订阅名称（最多 80 字）')
+    if url and text:
+        raise ValueError('每次仅导入一个来源')
     rows=parse(fetch(url) if url else text)
     if ident in c['sources'] and not any(not r['reason'] for r in rows):
         raise ValueError('更新后的订阅没有支持的节点；保留原节点，请检查订阅类型')
     c['sources'][ident]={'name':name.strip(),'url':url,'nodes':rows}
     profiles.atomic_json(store_path(),c)
     return {'id':ident,'count':len(rows),'supported':sum(not r['reason'] for r in rows)}
+
+
+def rename_source(ident, name):
+    data = catalog()
+    if ident not in data["sources"]:
+        raise ValueError("订阅不存在")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+        raise ValueError("请填写订阅名称（最多 80 字）")
+    data["sources"][ident]["name"] = name.strip()
+    profiles.atomic_json(store_path(), data)
+    return {"id": ident}
+
+
+def choose_source(ident):
+    source = catalog()["sources"].get(ident)
+    if source is None:
+        raise ValueError("订阅不存在")
+    selection = profiles.selection()
+    remembered = selection.get("remembered", {}).get(ident)
+    if remembered in profiles.list_profiles():
+        config, _, _ = profiles.load(remembered)
+        node_id = config.get("subscription_ref", {}).get("node")
+        if any(row["id"] == node_id and not row["reason"] for row in source["nodes"]):
+            result = select(ident, node_id)
+            profiles.use(result["id"])
+            return result
+    selection.update(id="", source=ident)
+    profiles.atomic_json(profiles.ROOT / ".current.json", selection)
+    return {"id": ""}
+
+
+def remove_source(ident):
+    c=catalog()
+    if ident not in c['sources']:
+        raise ValueError('订阅不存在')
+    selection = profiles.selection()
+    if selection.get("source") == ident:
+        selection["source"] = ""
+        profiles.atomic_json(profiles.ROOT / ".current.json", selection)
+    del c['sources'][ident]
+    profiles.atomic_json(store_path(),c)
 
 
 def node(source,node_id):
@@ -144,15 +207,19 @@ def node(source,node_id):
     return row['node']
 
 
-def select(source,node_id):
-    n=node(source,node_id)
+def candidate(source,node_id,snapshot=None):
+    n=node(source,node_id) if snapshot is None else snapshot
     ident='node-'+hashlib.sha256((source+node_id).encode()).hexdigest()[:16]
     if ident in profiles.list_profiles():
-        c,creds,_=profiles.load(ident);rev=profiles.revision(ident)
+        c,_,_=profiles.load(ident)
     else:
-        c={'name':n['name'],'connection_type':'node','default':'proxy','direct':['localhost','127.0.0.0/8','::1/128','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'],'proxy':[],'block':[],'interface':'','company_dns':{'domains':[],'servers':[]},'china_routing':{'enabled':False}}
-        creds={};rev=None
+        c={**profiles.default_rules(), 'name':n['name'], 'connection_type':'node', 'interface':''}
     c['subscription_ref']={'source':source,'node':node_id}
-    creds={'node':n}
+    return ident, (c, {'node':n}, profiles.directory(ident))
+
+
+def select(source,node_id):
+    ident,(c,creds,_)=candidate(source,node_id)
+    rev=profiles.revision(ident) if ident in profiles.list_profiles() else None
     profiles.save(ident,c,creds,rev)
     return {'id':ident,'name':c['name']}

@@ -121,7 +121,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             ident=subscriptions.select(imported['id'],row['id'])['id'];resident=Resident();state=await resident.start(ident)
             try:
                 with patch.object(nodes.NodeTransport,'open',new_callable=AsyncMock,side_effect=OSError()),patch('relay.socket_open',new_callable=AsyncMock) as direct:
-                    r,w=await asyncio.open_connection('127.0.0.1',state['port']);w.write(f'CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {resident.relay.local_auth}\r\n\r\n'.encode());await w.drain()
+                    r,w=await asyncio.open_connection('127.0.0.1',state['port']);w.write(f'CONNECT example.com:443 HTTP/1.1\r\n\r\n'.encode());await w.drain()
                     self.assertIn(b'502',await r.read());direct.assert_not_called();w.close();await w.wait_closed()
             finally:await resident.stop()
             with self.assertRaises(OSError):await asyncio.open_connection('127.0.0.1',state['port'])

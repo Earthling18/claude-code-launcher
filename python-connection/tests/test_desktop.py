@@ -46,14 +46,11 @@ class DesktopLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state["model_verified"])
         home = profiles.ROOT / ".desktop/test/codex-home"
         self.assertTrue((home / "ready").exists())
-        self.assertIn('127.0.0.1', (home / ".env").read_text())
+        self.assertIn('HTTPS_PROXY=http://127.0.0.1:', (home / ".env").read_text())
         self.assertNotIn('old.invalid', (home / ".env").read_text())
         self.assertEqual((home / ".env").stat().st_mode & 0o777, 0o600)
         self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
         self.assertNotIn("SECRET", json.dumps(state))
-        credential = await self.session.local_credential()
-        self.assertNotEqual(credential["password"], "CLOUD_SECRET")
-        self.assertNotIn(credential["password"], json.dumps(state))
         self.assertEqual(os.environ["HTTPS_PROXY"], "http://old.invalid:9")
         with self.assertRaises(ValueError):
             await self.session.start("test", "isolated")
@@ -61,8 +58,6 @@ class DesktopLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.session.stop()
         self.assertFalse((home / ".env").exists())
         self.assertTrue((home / "auth.json").exists())
-        with self.assertRaises(ValueError):
-            await self.session.local_credential()
         self.assertFalse((home.parent / "owner.json").exists())
         self.assertEqual(before, (self.original / "auth.json").read_bytes())
         with self.assertRaises(OSError):
