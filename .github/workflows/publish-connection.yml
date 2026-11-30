@@ -1,7 +1,9 @@
 name: Publish connection helper
 on:
   push:
+    branches: ['release/*']
     tags: ['connection-v*']
+    paths: ['python-connection/**', '.github/workflows/publish-connection.yml']
 permissions:
   contents: write
 jobs:
@@ -19,6 +21,7 @@ jobs:
         run: python -m unittest -v test_connection.RelayTests.test_ip_no_domain_trusted_ip_san_and_explicit_pin test_connection.RelayTests.test_certificate_mismatch_fails_closed test_connection.RelayTests.test_cloud_authenticated_tls_and_passwordless_loopback_streaming
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/connection-v')
     needs: verify-cloud-tls
     runs-on: ubuntu-latest
     steps:
