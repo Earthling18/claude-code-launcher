@@ -169,7 +169,9 @@ impl ConfigStorage {
         let config_path = Self::get_config_path()?;
 
         if !config_path.exists() {
-            return Ok(AppConfigV2::default());
+            let initial = AppConfigV2::default();
+            Self::save_config_v2(&initial)?;
+            return Ok(initial);
         }
 
         let content =

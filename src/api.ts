@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { DependencyStatus, AppConfig, DiagnosticsStatus } from './types';
 import type { Project, ProjectConfig, ProjectOrderItem, PinnedOrderItem, ConfigScanResult } from './types/project';
-import type { GlobalPresets, ProxyPreset, PythonConnection, ModelPreset, ModelProbeResult, ModelApiFormat } from './types/presets';
+import type { GlobalPresets, PresetProjectChoice, ProxyPreset, PythonConnection, ModelPreset, ModelProbeResult, ModelApiFormat } from './types/presets';
 
 export const api = {
   // 依赖检测
@@ -126,6 +126,10 @@ export const systemApi = {
 
 // Global presets API (proxy + model)
 export const presetsApi = {
+  previewProjects: (kind: 'proxy' | 'model', presetId: string) =>
+    invoke<PresetProjectChoice[]>('preview_preset_projects', { kind, presetId }),
+  applyProjects: (kind: 'proxy' | 'model', presetId: string, selected: PresetProjectChoice[]) =>
+    invoke<number>('apply_preset_projects', { kind, presetId, selected }),
   canApplyDefaultModel: () => invoke<boolean>('can_apply_default_model'),
   applyDefaultModel: (presetId: string, cli: 'claude' | 'codex') => invoke<Project>('apply_default_model', { presetId, cli }),
   getAll: () => invoke<GlobalPresets>('get_global_presets'),

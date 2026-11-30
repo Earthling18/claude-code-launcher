@@ -405,3 +405,15 @@ select:focus {
   padding: var(--space-4);
   box-shadow: var(--shadow-card);
 }
+
+dialog.preset-apply-dialog {
+  margin: auto;
+  width: min(540px, 92vw);
+  max-height: 84vh;
+  padding: 0;
+  border: 0;
+  color: var(--text-primary);
+  background: transparent;
+}
+dialog.preset-apply-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+dialog.preset-apply-dialog input[type="checkbox"] { width: 14px; height: 14px; flex: none; accent-color: var(--accent); }

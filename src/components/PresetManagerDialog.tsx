@@ -5,6 +5,7 @@ import { toast } from '../lib/toast';
 import type { ModelApiFormat, ModelPreset, ModelProbeResult, ProxyPreset } from '../types/presets';
 import { PythonConnectionEditor } from './PythonConnectionEditor';
 import { proxySummary, type PythonConnection } from '../types/presets';
+import { ApplyPresetDialog } from './ApplyPresetDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 
 type Kind = 'proxy' | 'model';
@@ -19,6 +20,7 @@ interface PresetManagerDialogProps {
   kind: Kind;
   onClose: () => void;
   onChanged?: (newId?: string, supportedFormats?: ModelApiFormat[]) => void;
+  onProjectsApplied?: () => void;
   onFirstModelCreated?: (model: ModelPreset, preferredFormat: ModelApiFormat) => void;
   showTabs?: boolean;
   modelApiFormat?: ModelApiFormat;
@@ -57,6 +59,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
   onClose,
   onChanged,
   onFirstModelCreated,
+  onProjectsApplied,
   showTabs = false,
 }) => {
   const [kind, setKind] = useState<Kind>(initialKind);
@@ -69,6 +72,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
   const [probe, setProbe] = useState<ProbeState>({ kind: 'idle' });
   const [activeEndpoint, setActiveEndpoint] = useState<ModelApiFormat>('anthropic_messages');
   const [pendingDelete, setPendingDelete] = useState<{ id: string; refs: number; name: string } | null>(null);
+  const [applyTarget, setApplyTarget] = useState<{ id: string; name: string } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
   const [saving, setSaving] = useState(false);
@@ -92,6 +96,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    setApplyTarget(null);
     setKind(initialKind);
     setDraft(null);
     setError(null);
@@ -348,7 +353,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
             ) : (
               <div className="space-y-1">
                 {kind === 'proxy' ? proxies.map((proxy) => (
-                  <PresetRow key={proxy.id} title={proxy.name} subtitle={proxySummary(proxy)} onEdit={() => startEditProxy(proxy)} onDelete={() => requestDelete(proxy.id, proxy.name)} />
+                  <PresetRow key={proxy.id} title={proxy.name} subtitle={proxySummary(proxy)} onApply={onProjectsApplied && (() => setApplyTarget(proxy))} onEdit={() => startEditProxy(proxy)} onDelete={() => requestDelete(proxy.id, proxy.name)} />
                 )) : visibleModels.map((model) => (
                   <PresetRow
                     key={model.id}
@@ -358,6 +363,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
                       claude_base_url: model.claude_base_url || (model.api_format !== 'openai_responses' ? model.base_url ?? '' : ''),
                       codex_base_url: model.codex_base_url || (model.api_format === 'openai_responses' ? model.base_url ?? '' : ''),
                     })}
+                    onApply={onProjectsApplied && (() => setApplyTarget(model))}
                     onEdit={() => startEditModel(model)}
                     onDelete={() => requestDelete(model.id, model.name)}
                   />
@@ -372,6 +378,7 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
           </div>
         </motion.div>
 
+        {applyTarget && onProjectsApplied && <ApplyPresetDialog kind={kind} preset={applyTarget} onClose={() => setApplyTarget(null)} onApplied={onProjectsApplied} />}
         <ConfirmDialog
           isOpen={!!pendingDelete}
           title={`删除${kind === 'proxy' ? '代理' : '模型'}配置`}
@@ -389,8 +396,8 @@ export const PresetManagerDialog: React.FC<PresetManagerDialogProps> = ({
 
 const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => <div><label className="block font-mono text-[10px] uppercase tracking-[0.14em] text-text-tertiary mb-1.5">{label}</label>{children}</div>;
 
-const PresetRow: React.FC<{ title: string; subtitle: string; badge?: string; onEdit: () => void; onDelete: () => void }> = ({ title, subtitle, badge, onEdit, onDelete }) => (
-  <div className="list-row"><div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="font-mono text-[12px] text-text-primary truncate">{title}</span>{badge && <span className="text-[9.5px] border border-line-strong text-text-tertiary px-1.5 py-0.5 rounded-sm shrink-0">{badge}</span>}</div><div className="font-mono text-[10.5px] text-text-tertiary truncate mt-0.5">{subtitle}</div></div><button type="button" onClick={onEdit} className="btn btn-ghost btn-sm">编辑</button><button type="button" onClick={onDelete} className="btn btn-ghost btn-sm text-error/80">删除</button></div>
+const PresetRow: React.FC<{ title: string; subtitle: string; badge?: string; onApply?: () => void; onEdit: () => void; onDelete: () => void }> = ({ title, subtitle, badge, onApply, onEdit, onDelete }) => (
+  <div className="list-row"><div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="font-mono text-[12px] text-text-primary truncate">{title}</span>{badge && <span className="text-[9.5px] border border-line-strong text-text-tertiary px-1.5 py-0.5 rounded-sm shrink-0">{badge}</span>}</div><div className="font-mono text-[10.5px] text-text-tertiary truncate mt-0.5">{subtitle}</div></div>{onApply && <button type="button" onClick={onApply} className="btn btn-secondary btn-sm" aria-label={`应用 ${title}`}>应用</button>}<button type="button" onClick={onEdit} className="btn btn-ghost btn-sm">编辑</button><button type="button" onClick={onDelete} className="btn btn-ghost btn-sm text-error/80">删除</button></div>
 );
 
 const ProbeResult: React.FC<{ state: ProbeState; apiFormat: ModelApiFormat; hasModel: boolean; onPick: (model: string) => void }> = ({ state, apiFormat, hasModel, onPick }) => {

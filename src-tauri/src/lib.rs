@@ -233,6 +233,8 @@ pub fn run() {
             commands::network::connection_action,
             commands::network::select_connection_file,
             commands::get_global_presets,
+            services::preset_application::preview_preset_projects,
+            services::preset_application::apply_preset_projects,
             commands::can_apply_default_model,
             commands::apply_default_model,
             commands::create_proxy_preset,

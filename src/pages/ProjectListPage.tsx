@@ -446,6 +446,7 @@ export const ProjectListPage: React.FC = () => {
         showTabs
         onClose={() => { setShowPresets(false); reloadPresets(); }}
         onChanged={() => { reloadPresets(); }}
+        onProjectsApplied={loadProjects}
         onFirstModelCreated={offerDefaultModel}
       />
 

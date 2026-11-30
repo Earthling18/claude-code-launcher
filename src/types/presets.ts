@@ -50,3 +50,12 @@ export function proxySummary(proxy: ProxyPreset): string {
     return url.toString();
   } catch { return '代理地址待检查'; }
 }
+
+export interface PresetProjectChoice {
+  id: string;
+  name: string;
+  directory: string;
+  cli: 'claude' | 'codex';
+  current_name: string;
+  current_id: string | null;
+}
