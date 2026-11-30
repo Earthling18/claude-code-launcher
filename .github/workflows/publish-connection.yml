@@ -5,7 +5,21 @@ on:
 permissions:
   contents: write
 jobs:
+  verify-cloud-tls:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise cloud TLS using native Windows sockets
+        working-directory: python-connection/tests
+        run: python -m unittest -v test_connection.RelayTests.test_ip_no_domain_trusted_ip_san_and_explicit_pin test_connection.RelayTests.test_certificate_mismatch_fails_closed test_connection.RelayTests.test_cloud_authenticated_tls_and_passwordless_loopback_streaming
+
   publish:
+    needs: verify-cloud-tls
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
